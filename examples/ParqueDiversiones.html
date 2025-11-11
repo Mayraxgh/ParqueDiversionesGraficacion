@@ -1,0 +1,443 @@
+<!DOCTYPE html>  
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Parque de Diversiones</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" type="image/png" href="models/rueda-de-la-fortuna.png">
+</head>
+<body style="margin:0; overflow:hidden;">
+<audio id="bg-music" autoplay loop>
+  <source src="models/audio/musica_carrusel.mp3" type="audio/mpeg">
+  Tu navegador no soporta el audio.
+</audio>
+<script type="importmap">
+{
+  "imports": {
+    "three": "../build/three.module.js",
+    "three/addons/": "./jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+let scene, camera, renderer;
+let personaje, mixer, idleAction, walkAction, runAction, jumpAction, danceAction, hitAction, activeAction;
+let stylizedRock;
+let keys = {};
+let yaw = 0, pitch = 0;
+let distance = 30;
+const clock = new THREE.Clock();
+const mixers = [];
+let spotLight;
+
+let isJumping = false;
+let velocityY = 0;
+const gravity = -50;
+const jumpSpeed = 15;
+let isHit = false;
+let hitProtection = false;
+let hitProtectionTime = 5;
+let hitProtectionTimer = 0;
+let isDancing = false;
+
+// para colisiones
+const personajeBox = new THREE.Box3();
+const rockBox = new THREE.Box3();
+
+// lista de objetos con colisión (todos los GLB grandes)
+const collidableObjects = [];
+
+init();
+animate();
+
+function init() {
+    scene = new THREE.Scene();
+
+    // 🌄 Fondo HDRI
+    new RGBELoader().load('models/rgbe/citrus_orchard_puresky_4k.hdr', texture=>{
+        texture.mapping = THREE.EquirectangularReflectionMapping;
+        scene.background = texture;
+        scene.environment = texture;
+    });
+
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 2000);
+
+    // 💡 Luz direccional fuerte y cálida
+    const dirLight = new THREE.DirectionalLight(0xfff2cc, 4);
+    dirLight.position.set(80, 180, 120);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    // 💡 Luz ambiental blanca brillante
+    const ambient = new THREE.AmbientLight(0xffffff, 2.3);
+    scene.add(ambient);
+
+    // 💡 Luz puntual que sigue al personaje
+    spotLight = new THREE.SpotLight(0xffffff, 5, 300, Math.PI / 4, 0.4, 1);
+    spotLight.position.set(0, 200, 100);
+    spotLight.castShadow = true;
+    scene.add(spotLight);
+    scene.add(spotLight.target);
+
+    // Renderizador
+    renderer = new THREE.WebGLRenderer({antialias:true});
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // 🌿 Piso con textura
+    const loader = new THREE.TextureLoader();
+    const floorTex = loader.load('models/fbx/textures/pasto.png');
+    floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping;
+    floorTex.repeat.set(100,100);
+    const floorMat = new THREE.MeshStandardMaterial({map:floorTex,color:0x98a87a,roughness:0.95});
+    const floorGeo = new THREE.PlaneGeometry(600,600);
+    const floor = new THREE.Mesh(floorGeo,floorMat);
+    floor.rotation.x = -Math.PI/2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    const fbxLoader = new FBXLoader();
+    const gltfLoader = new GLTFLoader();
+
+    // 🧍‍♀️ Personaje principal
+    fbxLoader.load('models/fbx/Idle.fbx', fbx => {
+        personaje = fbx;
+        personaje.scale.set(0.05, 0.05, 0.05);
+        personaje.position.set(0, 0, 0);
+
+        personaje.traverse(child => {
+            if (child.isMesh) {
+                child.castShadow = true;
+                child.receiveShadow = true;
+                if (child.material) {
+                    if (!(child.material instanceof THREE.MeshStandardMaterial)) {
+                        const map = child.material.map ? child.material.map : null;
+                        child.material = new THREE.MeshStandardMaterial({ map });
+                    }
+                    child.material.transparent = false;
+                    child.material.opacity = 1;
+                    child.material.metalness = 0.5;
+                    child.material.roughness = 0.25;
+                    child.material.envMapIntensity = 2;
+                }
+            }
+        });
+
+        scene.add(personaje);
+        mixer = new THREE.AnimationMixer(personaje);
+        mixers.push(mixer);
+
+        idleAction = mixer.clipAction(fbx.animations[0]);
+        activeAction = idleAction;
+        idleAction.play();
+
+        fbxLoader.load('models/fbx/Walking.fbx', w => { walkAction = mixer.clipAction(w.animations[0]); });
+        fbxLoader.load('models/fbx/Running.fbx', r => { runAction = mixer.clipAction(r.animations[0]); });
+        fbxLoader.load('models/fbx/Jumping.fbx', j => {
+            jumpAction = mixer.clipAction(j.animations[0]);
+            jumpAction.loop = THREE.LoopOnce;
+            jumpAction.clampWhenFinished = true;
+        });
+        fbxLoader.load('models/fbx/Hip Hop Dancing (2).fbx', d => {
+            danceAction = mixer.clipAction(d.animations[0]);
+            danceAction.loop = THREE.LoopOnce;
+            danceAction.clampWhenFinished = true;
+        });
+        fbxLoader.load('models/fbx/Hit On Back Of Head.fbx', h => {
+            hitAction = mixer.clipAction(h.animations[0]);
+            hitAction.loop = THREE.LoopOnce;
+            hitAction.clampWhenFinished = true;
+        });
+
+        spotLight.target = personaje;
+    });
+
+    // 🌋 Roca estilizada (colisión)
+    gltfLoader.load('models/fbx/stylized_rockpiedra_estilizada.glb', gltf=>{
+        stylizedRock = gltf.scene;
+        stylizedRock.scale.set(0.5,0.5,0.5);
+        stylizedRock.position.set(-40,0,-80);
+        stylizedRock.traverse(c=>{ if(c.isMesh){ c.castShadow=true; c.receiveShadow=true; }});
+        scene.add(stylizedRock);
+        collidableObjects.push(stylizedRock);
+    });
+
+    // 🌍 MODELOS GLB (sin mover ni rotar nada)
+    const glbModels = [
+        { name: 'flyingSwings', file: 'flying_swings.glb', scale: 5, pos: [50, 0, -120], rotate: true },
+        { name: 'bumperCars', file: 'bumper_cars_game_attraction.glb', scale: 5, pos: [70, 0, 120], rotY: -265 },
+        { name: 'iceCreamCart', file: 'ice_cream_food_cart.glb', scale: 5, pos: [0, 0, 100] },
+        { name: 'parkBench', file: 'bench__park_-_13mb.glb', scale: 5, pos: [-60, 0, -20] },
+        { name: 'jacaranda', file: 'jacaranda_-_arbol.glb', scale: 30, pos: [30, 0, -170] },
+        { name: 'jacaranda', file: 'jacaranda_-_arbol.glb', scale: 30, pos: [-10, 0, 140] },
+        { name: 'jacaranda', file: 'jacaranda_-_arbol.glb', scale: 30, pos: [120, 0, -130] },
+        { name: 'jacaranda', file: 'jacaranda_-_arbol.glb', scale: 30, pos: [180, 0, 90] },
+        { name: 'daisies', file: 'daisies.glb', scale: 5, pos: [-20, 0, -140] },
+        { name: 'cherryTree', file: 'cherry_tree.glb', scale: 50, pos: [0, 0, -70] },
+        { name: 'cherryTree', file: 'cherry_tree.glb', scale: 50, pos: [-40, 0, 120] },
+        { name: 'cherryTree', file: 'cherry_tree.glb', scale: 50, pos: [100, 0, -120] },
+        { name: 'cherryTree', file: 'cherry_tree.glb', scale: 50, pos: [160, 0, 60] },
+        { name: 'cherryTree', file: 'cherry_tree.glb', scale: 50, pos: [-20, 0, -150] },
+        { name: 'lampPost', file: 'lamp_post.glb', scale: 0.3, pos: [20, 0, -40] },
+        { name: 'lampPost', file: 'lamp_post.glb', scale: 0.3, pos: [-25, 0, 100] },
+        { name: 'lampPost', file: 'lamp_post.glb', scale: 0.3, pos: [120, 0, -120] },
+        { name: 'lampPost', file: 'lamp_post.glb', scale: 0.3, pos: [155, 0, 80] },
+        { name: 'ferrisWheel', file: 'ferris_wheel.glb', scale: 5, pos: [200, 0, -50], rotY: 280 },
+        { name: 'cocoClown', file: 'coco_the_clown.glb', scale: 3, pos: [-50, 0, -30], rotY: 280 },
+        { name: 'cocoClown', file: 'coco_the_clown.glb', scale: 3, pos: [165, 0, 5], rotY: -280 },
+        { name: 'skyDrop', file: 'animated_sky_drop.glb', scale: 6, pos: [-100, 0, 120], rotY: -265 }
+    ];
+
+    glbModels.forEach(item => {
+        gltfLoader.load(`models/fbx/${item.file}`, gltf => {
+            const obj = gltf.scene;
+            obj.scale.set(item.scale, item.scale, item.scale);
+            obj.position.set(...item.pos);
+            if (item.rotY) obj.rotation.y = THREE.MathUtils.degToRad(item.rotY);
+            obj.traverse(c => { if (c.isMesh) { c.castShadow = true; c.receiveShadow = true; } });
+            scene[item.name] = obj;
+            scene.add(obj);
+            collidableObjects.push(obj);
+        });
+    });
+
+    window.addEventListener('resize', onWindowResize);
+    document.addEventListener('keydown', e=>keys[e.code]=true);
+    document.addEventListener('keyup', e=>keys[e.code]=false);
+
+    document.addEventListener('keydown', e=>{
+        if(e.code==='KeyE' && !isDancing && !isJumping && !isHit && danceAction){
+            isDancing = true;
+            playAction(danceAction, 0.2, true, ()=>{ isDancing=false; updateAnimation(false); });
+        }
+    });
+
+    document.addEventListener('keydown', e=>{
+        if(e.code==='Space' && !isJumping && !isHit && !isDancing && jumpAction){
+            isJumping = true;
+            velocityY = jumpSpeed;
+            playAction(jumpAction, 0.1, false, ()=>{ isJumping=false; personaje.position.y=0; updateAnimation(false); });
+        }
+    });
+
+    // Cámara rotación
+    let dragging=false, prevX=0, prevY=0;
+    document.addEventListener('mousedown', e=>{dragging=true; prevX=e.clientX; prevY=e.clientY;});
+    document.addEventListener('mouseup', ()=>dragging=false);
+    document.addEventListener('mousemove', e=>{
+        if(dragging){
+            yaw -= (e.clientX-prevX)*0.002;
+            pitch = Math.max(-Math.PI/3, Math.min(Math.PI/3, pitch-(e.clientY-prevY)*0.002));
+            prevX = e.clientX; prevY = e.clientY;
+        }
+    });
+}
+
+function playAction(action, fadeTime=0.1, waitFinish=false, onFinish=null){
+    if(activeAction) activeAction.fadeOut(fadeTime);
+    action.reset().fadeIn(fadeTime).play();
+    activeAction = action;
+
+    if(waitFinish && onFinish){
+        const handler = e=>{
+            if(e.action===action){
+                mixer.removeEventListener('finished', handler);
+                onFinish();
+            }
+        };
+        mixer.addEventListener('finished', handler);
+    }
+}
+
+function updateAnimation(moving){
+    if(!idleAction || !walkAction || isHit || isJumping || isDancing) return;
+    let newAction = moving ? ((keys['ShiftLeft']||keys['ShiftRight'])?runAction:walkAction) : idleAction;
+    if(newAction && newAction!==activeAction){
+        if(activeAction) activeAction.fadeOut(0.2);
+        newAction.reset().fadeIn(0.2).play();
+        activeAction = newAction;
+    }
+}
+
+function animate(){
+    const delta = clock.getDelta();
+    mixers.forEach(m=>m.update(delta));
+
+    if(hitProtection){
+        hitProtectionTimer -= delta;
+        if(hitProtectionTimer<=0){ hitProtection=false; }
+    }
+
+    if(personaje){
+        const speed = (keys['ShiftLeft']||keys['ShiftRight']) ? 25*delta : 10*delta;
+        const direction = new THREE.Vector3();
+        if(keys['KeyW']) direction.z -=1;
+        if(keys['KeyS']) direction.z +=1;
+        if(keys['KeyA']) direction.x -=1;
+        if(keys['KeyD']) direction.x +=1;
+        const moving = direction.length()>0;
+
+        if(!isDancing && !isHit) updateAnimation(moving);
+
+        if(moving && !isDancing && !isHit){
+            direction.normalize();
+            const forward = new THREE.Vector3(Math.sin(yaw),0,Math.cos(yaw));
+            const right = new THREE.Vector3(Math.sin(yaw-Math.PI/2),0,Math.cos(yaw-Math.PI/2));
+            const moveDir = new THREE.Vector3();
+            moveDir.addScaledVector(forward,-direction.z);
+            moveDir.addScaledVector(right,direction.x);
+
+            // Movimiento con colisión
+            const newPos = personaje.position.clone().addScaledVector(moveDir, speed);
+            const tolerance = 0.4;
+            if (!checkCollision(newPos, tolerance)) {
+                personaje.position.copy(newPos);
+            }
+
+            personaje.rotation.y = THREE.MathUtils.lerp(personaje.rotation.y, Math.atan2(moveDir.x,moveDir.z),0.2);
+        }
+
+        // Gravedad
+        if(isJumping){
+            velocityY += gravity * delta;
+            personaje.position.y += velocityY * delta;
+            if(personaje.position.y <= 0){
+                personaje.position.y = 0;
+                velocityY = 0;
+                isJumping = false;
+                updateAnimation(false);
+            }
+        }
+
+        // Cámara
+        const offsetX=Math.sin(yaw)*Math.cos(pitch)*distance;
+        const offsetY=Math.sin(pitch)*distance+10;
+        const offsetZ=Math.cos(yaw)*Math.cos(pitch)*distance;
+        camera.position.set(personaje.position.x-offsetX, personaje.position.y+10+offsetY, personaje.position.z-offsetZ);
+        camera.lookAt(personaje.position.x, personaje.position.y+10, personaje.position.z);
+
+        // Luz sigue al personaje
+        spotLight.position.set(
+            personaje.position.x + 20,
+            personaje.position.y + 150,
+            personaje.position.z + 20
+        );
+    }
+
+    if (scene.flyingSwings) scene.flyingSwings.rotation.y += 0.01;
+
+    renderer.render(scene,camera);
+    requestAnimationFrame(animate);
+}
+
+function onWindowResize(){
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// función de colisión
+function checkCollision(pos, tolerance = 0.3) {
+    const playerBox = new THREE.Box3().setFromCenterAndSize(pos, new THREE.Vector3(2.5, 8, 2.5));
+    for (const obj of collidableObjects) {
+        if (!obj) continue;
+        const box = new THREE.Box3().setFromObject(obj);
+        box.expandByScalar(-tolerance);
+        if (playerBox.intersectsBox(box)) return true;
+    }
+    return false;
+}
+</script>
+
+<!-- 🪧 Recuadro informativo en pantalla -->
+<div id="infoPanel">
+  <h1> Parque de Diversiones</h1>
+  <p><strong>Integrantes del equipo:</strong><br>
+  Gallegos Hernández Mayra Xóchitl – 23200836<br>
+  Domínguez Hernández Regina – 23200829</p>
+
+  <hr>
+
+  <h2> Controles</h2>
+  <ul>
+    <li><strong>W</strong> – Avanzar</li>
+    <li><strong>S</strong> – Retroceder</li>
+    <li><strong>A</strong> – Izquierda</li>
+    <li><strong>D</strong> – Derecha</li>
+    <li><strong>Shift + WSAD</strong> – Correr</li>
+    <li><strong>Espacio</strong> – Saltar</li>
+    <li><strong>E</strong> – Bailar</li>
+    <li><strong>Click + Arrastrar</strong> – Girar cámara</li>
+  </ul>
+</div>
+
+<style>
+  
+  #infoPanel {
+    position: absolute;
+    bottom: 15px;
+    left: 15px;
+    background: rgba(117, 78, 123, 0.8);
+    color: #f5f5f5;
+    padding: 18px 22px;
+    border-radius: 15px;
+    font-family: Arial, sans-serif;
+    max-width: 340px;
+    box-shadow: 0 0 20px rgba(209, 184, 248, 0.5);
+    border: 1px solid rgba(255,255,255,0.15);
+    backdrop-filter: blur(6px);
+  }
+
+  #infoPanel h1 {
+    font-weight: bold;
+    font-size: 24px;
+    color: #e9d8f7;
+    text-shadow: 2px 2px 5px #000;
+    margin-bottom: 10px;
+  }
+
+  #infoPanel p {
+    margin: 5px 0 10px 0;
+    font-size: 14px;
+    line-height: 1.4em;
+  }
+
+  #infoPanel strong {
+    color: #ffffff;
+  }
+
+  #infoPanel h2 {
+    font-size: 18px;
+    color: #e9d8f7;
+    margin-bottom: 6px;
+    text-shadow: 1px 1px 3px #000;
+  }
+
+  #infoPanel ul {
+    list-style: none;
+    padding-left: 10px;
+    margin: 0;
+    font-size: 14px;
+  }
+
+  #infoPanel li {
+    margin: 3px 0;
+  }
+
+  #infoPanel hr {
+    border: none;
+    height: 1px;
+    background-color: rgba(255,255,255,0.2);
+    margin: 8px 0;
+  }
+</style>
+
+</body>
+</html>
